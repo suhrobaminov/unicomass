@@ -13,7 +13,18 @@ export type ChatOptions = {
   messages: ChatMessage[];
   jsonMode?: boolean;
   temperature?: number;
+  /** Give up on a single provider call after this long (default 40s). */
+  callTimeoutMs?: number;
+  /** Stop trying more models/providers once this much time has passed (default 120s). */
+  budgetMs?: number;
 };
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s (UNAVAILABLE)`)), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
 
 /** Default model — fast and cost-effective. */
 export const DEFAULT_MODEL = "gemini-3.8-flash";
@@ -117,14 +128,18 @@ export async function geminiChat(opts: ChatOptions): Promise<string> {
   }
 
   const problems: string[] = [];
+  const started = Date.now();
+  const budget = opts.budgetMs ?? 120_000;
+  const callTimeout = opts.callTimeoutMs ?? 40_000;
   if (geminiKey) {
     const primary = (opts.model ?? DEFAULT_MODEL).replace(/^google\//, "");
     const models = [primary, ...GEMINI_FALLBACK_MODELS.filter((m) => m !== primary)];
     let geminiIssue = "";
     for (const model of models) {
       for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_MODEL; attempt++) {
+        if (Date.now() - started > budget) break;
         try {
-          return await callGemini(geminiKey, model, opts);
+          return await withTimeout(callGemini(geminiKey, model, opts), callTimeout, `Gemini ${model}`);
         } catch (err) {
           geminiIssue = classify(err);
           console.error(
@@ -133,7 +148,9 @@ export async function geminiChat(opts: ChatOptions): Promise<string> {
           );
           // Invalid key: retrying or trying other models with the same key won't help.
           if (geminiIssue.startsWith("key rejected")) break;
-          // Transient provider issues get bounded retries with exponential backoff.
+          // Overloaded or out of quota: this model won't recover in seconds, so try the next model right away.
+          if (/429|503|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand|overloaded|timed out/i.test(err instanceof Error ? err.message : String(err))) break;
+          // Other transient issues (network blips) get bounded retries with exponential backoff.
           if (attempt < MAX_ATTEMPTS_PER_MODEL && isTransient(err)) {
             await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
             continue;
@@ -149,7 +166,7 @@ export async function geminiChat(opts: ChatOptions): Promise<string> {
   }
   if (groqKey) {
     try {
-      return await callGroq(groqKey, opts);
+      return await withTimeout(callGroq(groqKey, opts), callTimeout, "Groq");
     } catch (err) {
       console.error("[ai] Groq fallback failed:", err instanceof Error ? err.message : err);
       problems.push(`Groq: ${classify(err)}`);

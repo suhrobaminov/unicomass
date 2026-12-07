@@ -118,7 +118,7 @@ async function runResearch(data: ResearchInput, keepText = false) {
             include_answer: false,
             include_raw_content: false,
           }),
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(7000),
         });
         if (!tavilyResponse.ok) {
           providerErrors.push("Tavily Search API HTTP " + tavilyResponse.status);
@@ -150,7 +150,7 @@ async function runResearch(data: ResearchInput, keepText = false) {
           search_lang: "en",
         }), {
           headers: { Accept: "application/json", "X-Subscription-Token": braveKey },
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(7000),
         });
         if (!braveResponse.ok) {
           providerErrors.push("Brave Search API HTTP " + braveResponse.status);
@@ -177,7 +177,7 @@ async function runResearch(data: ResearchInput, keepText = false) {
       try {
         const response = await fetch(provider.url, {
           headers: { "user-agent": "Mozilla/5.0 (compatible; UniCompassAdmissionsResearch/1.0)", accept: provider.name === "Bing RSS" ? "application/rss+xml, application/xml, text/xml" : "text/html" },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(6000),
         });
         if (!response.ok) {
           providerErrors.push(provider.name + " HTTP " + response.status);
@@ -211,7 +211,7 @@ async function runResearch(data: ResearchInput, keepText = false) {
     }
     const sources = await Promise.all(results.slice(0, 5).map(async item => {
       try {
-        const page = await fetch(item.url, { headers: { "user-agent": "Mozilla/5.0 (compatible; UniCompassAdmissionsResearch/1.0)", accept: "text/html" }, signal: AbortSignal.timeout(8000), redirect: "follow" });
+        const page = await fetch(item.url, { headers: { "user-agent": "Mozilla/5.0 (compatible; UniCompassAdmissionsResearch/1.0)", accept: "text/html" }, signal: AbortSignal.timeout(6000), redirect: "follow" });
         if (!page.ok) return { ...item, pageStatus: "blocked", pageText: "" };
         const type = page.headers.get("content-type") ?? "";
         if (!type.includes("text/html")) return { ...item, pageStatus: "not-html", pageText: "" };
@@ -317,6 +317,22 @@ function normalizeFit(raw: string, sourceUrls: string[]): FitResult {
   };
 }
 
+const KEY_TERMS = /IELTS|TOEFL|Duolingo|English|SAT|ACT|test[- ]optional|GPA|grade|average|A[- ]level|IB |diploma|transcript|subject|mathematics|calculus|physics|chemistry|biology|prerequisite|requirement|minimum|deadline|apply|application|recommendation|reference|essay|personal statement|portfolio|interview|international|tuition|fee|cost|scholarship|financial aid|need-blind|need-based|Uzbekistan|attestat|secondary school/i;
+
+/** Keeps only the sentences of a page that talk about admissions, so the AI reads less. */
+function relevantText(text: string, max = 4500) {
+  const parts = text.split(/(?<=[.!?])\s+/);
+  const out: string[] = [];
+  let len = 0;
+  for (let i = 0; i < parts.length && len < max; i++) {
+    if (!KEY_TERMS.test(parts[i])) continue;
+    const chunk = parts[i].slice(0, 400);
+    out.push(chunk);
+    len += chunk.length + 1;
+  }
+  return out.length ? out.join(" ") : text.slice(0, 2500);
+}
+
 const FIT_PROMPT = `You are an experienced international admissions counselor. Compare ONE student's portfolio with ONE university's requirements.
 
 Evidence rules (strict):
@@ -335,7 +351,7 @@ Return ONE JSON object, no prose:
   "verdict_text": string (1-2 sentences: does the student meet the minimum requirements, and what blocks them),
   "competitiveness": "Reach" | "Target" | "Safety" | "Unknown",
   "competitiveness_reason": string (2 sentences comparing the student to admitted students),
-  "requirements": [ { "name": string, "required": string, "yours": string, "status": "meets"|"below"|"missing"|"not_required"|"unknown", "note": string, "source_url": string|null } ],
+  "requirements": (6-10 items) [ { "name": string, "required": string, "yours": string, "status": "meets"|"below"|"missing"|"not_required"|"unknown", "note": string, "source_url": string|null } ],
   "affordability": { "cost": string (approx. yearly cost of attendance in USD), "aid": string (aid for international students), "fits_budget": "yes"|"no"|"unknown", "note": string },
   "strengths": string[] (2-4 portfolio strengths for THIS university),
   "next_steps": string[] (3-6 concrete actions, most urgent first)
@@ -351,14 +367,22 @@ export const checkUniversityFit = createServerFn({ method: "POST" })
     return { university, portfolio };
   })
   .handler(async ({ data }) => {
-    const research = await runResearch(data.university, true);
-    const read = (research.sources as Source[]).filter((s) => s.pageStatus === "read" && s.pageText);
-    const pages = read.map((s, i) => `--- PAGE ${i + 1}: ${s.title}\nURL: ${s.url}\n${(s.pageText ?? "").slice(0, 9000)}`).join("\n\n");
+    // Web research gets at most 15 seconds; after that we compare with what we have.
+    const started = Date.now();
+    const research = await Promise.race([
+      runResearch(data.university, true).catch(() => null),
+      new Promise<null>((r) => setTimeout(() => r(null), 15_000)),
+    ]);
+    const read = ((research?.sources ?? []) as Source[]).filter((s) => s.pageStatus === "read" && s.pageText);
+    const pages = read.map((s, i) => `--- PAGE ${i + 1}: ${s.title}\nURL: ${s.url}\n${relevantText(s.pageText ?? "")}`).join("\n\n");
+    console.log("[fit] research", { ms: Date.now() - started, pages: read.length });
     const { geminiChat } = await import("@/lib/gemini.server");
     const u = data.university;
     const content = await geminiChat({
       jsonMode: true,
       temperature: 0.2,
+      callTimeoutMs: 35_000,
+      budgetMs: 70_000,
       messages: [
         { role: "system", content: FIT_PROMPT },
         {
@@ -367,12 +391,13 @@ export const checkUniversityFit = createServerFn({ method: "POST" })
         },
       ],
     });
+    console.log("[fit] done", { ms: Date.now() - started });
     const fit = normalizeFit(content, read.map((s) => s.url));
     if (!fit.requirements.length) throw new Error("The AI couldn't build a comparison this time. Please try again.");
     return {
       fit,
-      researchedAt: research.researchedAt,
+      researchedAt: research?.researchedAt ?? new Date().toISOString(),
       pagesRead: read.length,
-      sources: (research.sources as Source[]).map(({ pageText, ...s }) => s),
+      sources: ((research?.sources ?? []) as Source[]).map(({ pageText, ...s }) => s),
     };
   });
