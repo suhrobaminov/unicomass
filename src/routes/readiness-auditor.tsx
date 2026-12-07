@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { PageHeading } from "@/components/page-heading";
 import { checkUniversityFit, type FitResult, type RequirementCheck } from "@/lib/readiness-research.functions";
 import { loadStore } from "@/lib/local-store";
+import { track } from "@/lib/track";
 
 type CheckResult = { fit: FitResult; researchedAt: string; pagesRead: number; sources: Array<{ title: string; url: string; snippet: string; pageStatus: string }> };
 
@@ -79,6 +80,7 @@ function RequirementChecker() {
       };
       const r = await runCheck({ data: { university: { university: uni.name, program: uni.program, degree: uni.degree, intake: uni.intake, citizenship: uni.citizenship }, portfolio } });
       setResult(r as CheckResult);
+      track("requirement_check", { university: uni.name.trim().slice(0, 120), program: uni.program.slice(0, 80), country: uni.citizenship.slice(0, 40), verdict: (r as CheckResult).fit.verdict, chances: (r as CheckResult).fit.competitiveness, pages: (r as CheckResult).pagesRead });
       setCheckedFor(uni.name.trim());
       requestAnimationFrame(() => document.getElementById("checker-result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (e) {

@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
+import { track } from "@/lib/track";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -116,6 +117,7 @@ function FindYourMajorPage() {
     try {
       const stringified: Record<string, number> = {};
       for (const [k, v] of Object.entries(answers)) stringified[k] = v;
+      track("major_assessment", { profile: String(payload.profileLabel ?? "").slice(0, 80), top: String(payload.ranked[0]?.major.name ?? "").slice(0, 80) });
       saveAssessment({
         answers: stringified,
         completed: true,

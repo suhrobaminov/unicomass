@@ -1,5 +1,6 @@
 import { syncProfileToAccount } from "@/lib/profile-sync";
 import { useEffect, useRef, useState, useCallback, useId, isValidElement, cloneElement } from "react";
+import { track } from "@/lib/track";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -108,6 +109,8 @@ export function ProfileWizard() {
         data: { profile: { ...profile }, extracurriculars: ecs, awards },
       });
       const report = saveReport(payload as unknown as Record<string, unknown>);
+      const schools = (payload as { categorized_schools?: Array<{ school_name?: string }> }).categorized_schools ?? [];
+      track("report_generated", { major: (profile.intended_majors || "").slice(0, 80), sat: profile.sat_score ?? null, region: (profile.region || "").slice(0, 60), schools: schools.length, top: (schools[0]?.school_name ?? "").slice(0, 80) });
       toast.success("Report generated");
       navigate({ to: "/reports/$id", params: { id: report.id } });
     } catch (e) {

@@ -10,6 +10,7 @@ import {
   useRouterState,
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
+import { trackVisit } from "@/lib/track";
 
 import appCss from "../styles.css?url";
 import { AppHeader } from "@/components/app-header";
@@ -140,6 +141,7 @@ function RootComponent() {
 
 function RouteContent() {
   const path = useRouterState({ select: (s) => s.location.pathname });
+  useEffect(() => { if (!path.startsWith("/admin")) trackVisit(); }, [path]);
   useEffect(() => {
     const observer = new IntersectionObserver((entries) => {
       for (const entry of entries) if (entry.isIntersecting) { entry.target.classList.add("reveal-visible"); entry.target.classList.remove("reveal-pending"); observer.unobserve(entry.target); }
