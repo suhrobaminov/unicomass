@@ -28,8 +28,7 @@ function isOfficialish(url: string, university: string) {
   } catch { return false; }
 }
 
-export const researchUniversityRequirements = createServerFn({ method: "POST" })
-  .inputValidator((raw: unknown): ResearchInput => {
+function validateResearchInput(raw: unknown): ResearchInput {
     const d = raw as Partial<ResearchInput>;
     if (!d || typeof d.university !== "string" || d.university.trim().length < 2) throw new Error("Enter a university name.");
     return {
@@ -39,8 +38,12 @@ export const researchUniversityRequirements = createServerFn({ method: "POST" })
       intake: typeof d.intake === "string" ? d.intake.slice(0, 60) : "",
       citizenship: typeof d.citizenship === "string" ? d.citizenship.slice(0, 80) : "",
     };
-  })
-  .handler(async ({ data }) => {
+}
+
+type Source = { title: string; url: string; snippet: string; pageStatus: string; pageText?: string };
+
+/** Searches the web for the university's official admissions pages and reads them. */
+async function runResearch(data: ResearchInput, keepText = false) {
     const query = [
       '"' + data.university + '"',
       data.program,
@@ -244,7 +247,132 @@ export const researchUniversityRequirements = createServerFn({ method: "POST" })
       query, researchedAt: new Date().toISOString(),
       status: sources.some(s => s.pageStatus === "read") ? "completed" : "partial",
       message: "Automated public-web scan. Text matches are leads, not verified admissions decisions; open the official pages and confirm the exact rule for your program, citizenship and intake.",
-      sources: sources.map(({ pageText, ...source }) => source),
+      sources: sources.map(({ pageText, ...source }) => (keepText ? { ...source, pageText } : source)) as Source[],
       findings,
+    };
+}
+
+export const researchUniversityRequirements = createServerFn({ method: "POST" })
+  .inputValidator(validateResearchInput)
+  .handler(async ({ data }) => runResearch(data));
+
+// ---------------------------------------------------------------------------
+// Requirement checker: compares the student's portfolio with what the
+// university asks for, using the official pages found above as evidence.
+// ---------------------------------------------------------------------------
+
+export type Portfolio = Record<string, string>;
+
+export type RequirementCheck = {
+  name: string;
+  required: string;
+  yours: string;
+  status: "meets" | "below" | "missing" | "not_required" | "unknown";
+  note: string;
+  source_url: string | null;
+};
+
+export type FitResult = {
+  verdict: "meets" | "mostly" | "not_yet" | "unknown";
+  verdict_text: string;
+  competitiveness: "Reach" | "Target" | "Safety" | "Unknown";
+  competitiveness_reason: string;
+  requirements: RequirementCheck[];
+  affordability: { cost: string; aid: string; fits_budget: "yes" | "no" | "unknown"; note: string };
+  strengths: string[];
+  next_steps: string[];
+};
+
+const STATUSES = ["meets", "below", "missing", "not_required", "unknown"] as const;
+const str = (v: unknown, max = 600) => (typeof v === "string" ? v.trim().slice(0, max) : typeof v === "number" ? String(v) : "");
+const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => str(x, 400)).filter(Boolean).slice(0, 8) : []);
+
+function normalizeFit(raw: string, sourceUrls: string[]): FitResult {
+  let r: Record<string, any> = {};
+  try { r = JSON.parse(raw.replace(/^\s*```(?:json)?/i, "").replace(/```\s*$/, "").trim()); } catch { /* handled below */ }
+  const pick = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
+    (allowed as readonly string[]).includes(String(v)) ? (v as T) : fallback;
+  const requirements: RequirementCheck[] = (Array.isArray(r.requirements) ? r.requirements : []).slice(0, 14).map((q: any) => {
+    const url = str(q?.source_url, 500);
+    return {
+      name: str(q?.name, 80) || "Requirement",
+      required: str(q?.required, 400) || "Not stated",
+      yours: str(q?.yours, 300) || "Not provided",
+      status: pick(q?.status, STATUSES, "unknown"),
+      note: str(q?.note, 500),
+      // Only keep links to pages we actually read, so a "source" is never invented.
+      source_url: url && sourceUrls.includes(url) ? url : null,
+    };
+  });
+  const aff = r.affordability ?? {};
+  return {
+    verdict: pick(r.verdict, ["meets", "mostly", "not_yet", "unknown"] as const, requirements.length ? "unknown" : "unknown"),
+    verdict_text: str(r.verdict_text, 500),
+    competitiveness: pick(r.competitiveness, ["Reach", "Target", "Safety", "Unknown"] as const, "Unknown"),
+    competitiveness_reason: str(r.competitiveness_reason, 600),
+    requirements,
+    affordability: { cost: str(aff.cost, 200), aid: str(aff.aid, 300), fits_budget: pick(aff.fits_budget, ["yes", "no", "unknown"] as const, "unknown"), note: str(aff.note, 400) },
+    strengths: list(r.strengths),
+    next_steps: list(r.next_steps),
+  };
+}
+
+const FIT_PROMPT = `You are an experienced international admissions counselor. Compare ONE student's portfolio with ONE university's requirements.
+
+Evidence rules (strict):
+- OFFICIAL PAGES below were fetched from the web just now. Prefer them. When a requirement comes from a page, set "source_url" to that page's exact URL.
+- If the pages don't state something, you may use your own knowledge of the university's most recent published requirements, but then set "source_url" to null and start "note" with "Not on the pages we read —".
+- Never invent precise numbers you are unsure of; write "Not stated" and use status "unknown".
+- Judge minimum requirements (eligibility) separately from competitiveness (chance of admission).
+
+Status meanings: "meets" = student satisfies it; "below" = student has it but under the minimum/expected level; "missing" = required but the student hasn't provided/taken it yet; "not_required" = the university doesn't require it (e.g. test-optional); "unknown" = can't tell.
+
+Cover these when relevant: English proficiency (IELTS/TOEFL/Duolingo), SAT/ACT policy and admitted-student range, GPA/grades and required subjects for the program, required documents (transcripts, recommendations, essays, portfolio), application deadline for the given intake, anything specific to applicants from the student's country.
+
+Return ONE JSON object, no prose:
+{
+  "verdict": "meets" | "mostly" | "not_yet" | "unknown",
+  "verdict_text": string (1-2 sentences: does the student meet the minimum requirements, and what blocks them),
+  "competitiveness": "Reach" | "Target" | "Safety" | "Unknown",
+  "competitiveness_reason": string (2 sentences comparing the student to admitted students),
+  "requirements": [ { "name": string, "required": string, "yours": string, "status": "meets"|"below"|"missing"|"not_required"|"unknown", "note": string, "source_url": string|null } ],
+  "affordability": { "cost": string (approx. yearly cost of attendance in USD), "aid": string (aid for international students), "fits_budget": "yes"|"no"|"unknown", "note": string },
+  "strengths": string[] (2-4 portfolio strengths for THIS university),
+  "next_steps": string[] (3-6 concrete actions, most urgent first)
+}`;
+
+export const checkUniversityFit = createServerFn({ method: "POST" })
+  .inputValidator((raw: unknown) => {
+    const d = raw as { university?: unknown; portfolio?: unknown };
+    const university = validateResearchInput(d?.university);
+    const p = d?.portfolio && typeof d.portfolio === "object" ? (d.portfolio as Record<string, unknown>) : {};
+    const portfolio: Portfolio = {};
+    for (const [k, v] of Object.entries(p).slice(0, 30)) if (typeof v === "string" && v.trim()) portfolio[k.slice(0, 40)] = v.trim().slice(0, 1500);
+    return { university, portfolio };
+  })
+  .handler(async ({ data }) => {
+    const research = await runResearch(data.university, true);
+    const read = (research.sources as Source[]).filter((s) => s.pageStatus === "read" && s.pageText);
+    const pages = read.map((s, i) => `--- PAGE ${i + 1}: ${s.title}\nURL: ${s.url}\n${(s.pageText ?? "").slice(0, 9000)}`).join("\n\n");
+    const { geminiChat } = await import("@/lib/gemini.server");
+    const u = data.university;
+    const content = await geminiChat({
+      jsonMode: true,
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: FIT_PROMPT },
+        {
+          role: "user",
+          content: `UNIVERSITY: ${u.university}\nPROGRAM: ${u.program || "not specified"}\nDEGREE: ${u.degree}\nINTAKE: ${u.intake || "next intake"}\nSTUDENT CITIZENSHIP: ${u.citizenship || "not specified"}\n\nSTUDENT PORTFOLIO:\n${JSON.stringify(data.portfolio, null, 2)}\n\nOFFICIAL PAGES (${read.length}):\n${pages || "None could be read. Use your own knowledge and mark every requirement as not from the pages."}`,
+        },
+      ],
+    });
+    const fit = normalizeFit(content, read.map((s) => s.url));
+    if (!fit.requirements.length) throw new Error("The AI couldn't build a comparison this time. Please try again.");
+    return {
+      fit,
+      researchedAt: research.researchedAt,
+      pagesRead: read.length,
+      sources: (research.sources as Source[]).map(({ pageText, ...s }) => s),
     };
   });
